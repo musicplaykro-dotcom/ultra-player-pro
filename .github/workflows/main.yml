@@ -17,6 +17,10 @@ jobs:
         run: |
           tr -d '\r' < setup.sh | grep -v '^git add' | bash
 
+          # Enable Core Library Desugaring (required by Jellyfin FFmpeg decoder)
+          sed -i 's|targetCompatibility = JavaVersion.VERSION_17|targetCompatibility = JavaVersion.VERSION_17\n        isCoreLibraryDesugaringEnabled = true|' app/build.gradle.kts
+          sed -i 's|dependencies {|dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")|' app/build.gradle.kts
+
           ART=""
           VER=""
           for candidate in "media3-ffmpeg-decoder" "media3-decoder-ffmpeg"; do
