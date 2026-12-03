@@ -13,8 +13,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Generate Project Files
-        run: tr -d '\r' < setup.sh | grep -v '^git add' | bash
+      - name: Generate Project Files & Sync FFmpeg Decoder
+        run: |
+          tr -d '\r' < setup.sh | grep -v '^git add' | bash
+
+          ART=""
+          VER=""
+          for candidate in "media3-ffmpeg-decoder" "media3-decoder-ffmpeg"; do
+            META=$(curl -fsSL "https://repo.maven.apache.org/maven2/org/jellyfin/media3/${candidate}/maven-metadata.xml" 2>/dev/null || true)
+            if [ -n "$META" ]; then
+              VER=$(echo "$META" | grep -oE '<version>1\.[34]\.[^<]+</version>' | sed 's/<[^>]*>//g' | tail -n 1)
+              if [ -z "$VER" ]; then
+                VER=$(echo "$META" | grep -oE '<version>[^<]+</version>' | sed 's/<[^>]*>//g' | tail -n 1)
+              fi
+              if [ -n "$VER" ]; then
+                ART="$candidate"
+                break
+              fi
+            fi
+          done
+
+          echo "Resolved FFmpeg Decoder: org.jellyfin.media3:${ART}:${VER}"
+          if [ -n "$ART" ] && [ -n "$VER" ]; then
+            BASE_VER=$(echo "$VER" | cut -d'+' -f1 | cut -d'-' -f1)
+            echo "Syncing Media3 to version: ${BASE_VER}"
+            sed -i "s|org.jellyfin.media3:media3-ffmpeg-decoder:1.4.1+1|org.jellyfin.media3:${ART}:${VER}|g" app/build.gradle.kts
+            sed -i "s|androidx.media3:media3-\([a-z-]*\):1.4.1|androidx.media3:media3-\1:${BASE_VER}|g" app/build.gradle.kts
+            if [[ ! "$BASE_VER" =~ ^1\.[34]\. ]]; then
+              sed -i "s|compileSdk = 34|compileSdk = 35|g" app/build.gradle.kts
+            fi
+          else
+            echo "FFmpeg decoder metadata not found, building with standard Media3"
+            sed -i "/org.jellyfin.media3/d" app/build.gradle.kts
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
