@@ -1,9 +1,12 @@
-name: Build UltraPlayer Pro APK
+name: Build & Release UltraPlayer Pro
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -13,14 +16,223 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Generate Project Files & Sync FFmpeg Decoder
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Ensure Permanent Signing Key
+        run: |
+          if [ ! -f ultraplayer.jks ]; then
+            keytool -genkeypair -v \
+              -keystore ultraplayer.jks \
+              -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias ultraplayer \
+              -storepass ultraplayer123 -keypass ultraplayer123 \
+              -dname "CN=UltraPlayer, OU=App, O=UltraPlayer, L=IN, S=HR, C=IN"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add ultraplayer.jks
+            git commit -m "Add permanent signing key for 1-tap updates"
+            git push
+          fi
+
+      - name: Generate Project Files, Signing & Auto-Updater
+        env:
+          REPO_NAME: ${{ github.repository }}
+          RUN_NUM: ${{ github.run_number }}
         run: |
           tr -d '\r' < setup.sh | grep -v '^git add' | bash
 
-          # Enable Core Library Desugaring (required by Jellyfin FFmpeg decoder)
-          sed -i 's|targetCompatibility = JavaVersion.VERSION_17|targetCompatibility = JavaVersion.VERSION_17\n        isCoreLibraryDesugaringEnabled = true|' app/build.gradle.kts
-          sed -i 's|dependencies {|dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")|' app/build.gradle.kts
+          python3 - << 'PYEOF'
+          import os
 
+          repo = os.environ["REPO_NAME"]
+          run_num = int(os.environ["RUN_NUM"])
+          build_code = 100 + run_num
+          ver_name = f"1.{run_num}"
+
+          # 1. Patch app/build.gradle.kts (version, permanent signing, desugaring)
+          gradle_path = "app/build.gradle.kts"
+          g = open(gradle_path).read()
+          g = g.replace("versionCode = 1", f"versionCode = {build_code}")
+          g = g.replace('versionName = "1.0"', f'versionName = "{ver_name}"')
+          g = g.replace(
+              "targetCompatibility = JavaVersion.VERSION_17",
+              "targetCompatibility = JavaVersion.VERSION_17\n        isCoreLibraryDesugaringEnabled = true"
+          )
+          g = g.replace(
+              "dependencies {",
+              'dependencies {\n    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")'
+          )
+          signing_block = '''signingConfigs {
+                  create("ultraSign") {
+                      storeFile = rootProject.file("ultraplayer.jks")
+                      storePassword = "ultraplayer123"
+                      keyAlias = "ultraplayer"
+                      keyPassword = "ultraplayer123"
+                  }
+              }
+
+              buildTypes {
+                  getByName("debug") {
+                      signingConfig = signingConfigs.getByName("ultraSign")
+                  }'''
+          g = g.replace("buildTypes {", signing_block, 1)
+          open(gradle_path, "w").write(g)
+
+          # 2. Add AppUpdater.kt (Checks GitHub Releases for latest direct APK)
+          updater_code = r'''package com.myapps.ultraplayer
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.widget.Toast
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.concurrent.Executors
+
+          object AppUpdater {
+              private const val REPO_API = "https://api.github.com/repos/__REPO__/releases/latest"
+              private val executor = Executors.newSingleThreadExecutor()
+
+              fun checkForUpdate(activity: Activity, silent: Boolean = false) {
+                  if (!silent) {
+                      Toast.makeText(activity, "Checking for updates...", Toast.LENGTH_SHORT).show()
+                  }
+                  executor.execute {
+                      try {
+                          val pInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                              activity.packageManager.getPackageInfo(
+                                  activity.packageName,
+                                  PackageManager.PackageInfoFlags.of(0)
+                              )
+                          } else {
+                              @Suppress("DEPRECATION")
+                              activity.packageManager.getPackageInfo(activity.packageName, 0)
+                          }
+                          val currentCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                              pInfo.longVersionCode
+                          } else {
+                              @Suppress("DEPRECATION")
+                              pInfo.versionCode.toLong()
+                          }
+                          val currentName = pInfo.versionName ?: "1.0"
+
+                          val conn = (URL(REPO_API).openConnection() as HttpURLConnection).apply {
+                              requestMethod = "GET"
+                              connectTimeout = 8000
+                              readTimeout = 8000
+                              setRequestProperty("Accept", "application/vnd.github+json")
+                              setRequestProperty("User-Agent", "UltraPlayerPro")
+                          }
+
+                          if (conn.responseCode != 200) {
+                              if (!silent) {
+                                  activity.runOnUiThread {
+                                      Toast.makeText(activity, "No update found yet (${conn.responseCode})", Toast.LENGTH_SHORT).show()
+                                  }
+                              }
+                              return@execute
+                          }
+
+                          val jsonText = conn.inputStream.bufferedReader().use { it.readText() }
+                          val json = JSONObject(jsonText)
+                          val tagName = json.optString("tag_name", "")
+                          val body = json.optString("body", "")
+                          val htmlUrl = json.optString("html_url", "")
+
+                          var apkUrl = htmlUrl
+                          val assets = json.optJSONArray("assets")
+                          if (assets != null) {
+                              for (i in 0 until assets.length()) {
+                                  val asset = assets.getJSONObject(i)
+                                  val name = asset.optString("name", "")
+                                  if (name.endsWith(".apk", ignoreCase = true)) {
+                                      apkUrl = asset.optString("browser_download_url", htmlUrl)
+                                      break
+                                  }
+                              }
+                          }
+
+                          val codeMatch = Regex("BuildCode:\\s*(\\d+)").find(body)
+                          val remoteCode = codeMatch?.groupValues?.get(1)?.toLongOrNull()
+                              ?: Regex("v\\d+\\.(\\d+)").find(tagName)?.groupValues?.get(1)?.toLongOrNull()?.let { 100L + it }
+                              ?: 0L
+
+                          activity.runOnUiThread {
+                              if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                              if (remoteCode > currentCode && apkUrl.isNotEmpty()) {
+                                  AlertDialog.Builder(activity)
+                                      .setTitle("Naya Update Available ($tagName)")
+                                      .setMessage("Installed: v$currentName\nLatest: $tagName\n\nDirect APK download hoga aur bina uninstall kiye update ho jayega.")
+                                      .setPositiveButton("Download APK") { _, _ ->
+                                          activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(apkUrl)))
+                                      }
+                                      .setNegativeButton("Baad mein", null)
+                                      .show()
+                              } else if (!silent) {
+                                  Toast.makeText(activity, "App already latest version par hai (v$currentName)", Toast.LENGTH_SHORT).show()
+                              }
+                          }
+                      } catch (_: Exception) {
+                          if (!silent) {
+                              activity.runOnUiThread {
+                                  Toast.makeText(activity, "Update check failed: internet check karein", Toast.LENGTH_SHORT).show()
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+          '''.replace("__REPO__", repo)
+          updater_code = "\n".join(line[10:] if line.startswith("          ") else line for line in updater_code.splitlines())
+          open("app/src/main/java/com/myapps/ultraplayer/AppUpdater.kt", "w").write(updater_code)
+
+          # 3. Add Check Update button in activity_main.xml (Studio DSP tab)
+          xml_path = "app/src/main/res/layout/activity_main.xml"
+          xml = open(xml_path).read()
+          if "checkUpdateBtn" not in xml and "sleepStatusToolsText" in xml:
+              idx = xml.index("sleepStatusToolsText")
+              end = xml.index("/>", idx) + 2
+              btn_xml = '''
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/checkUpdateBtn"
+                            android:layout_width="match_parent"
+                            android:layout_height="44dp"
+                            android:layout_marginTop="12dp"
+                            android:text="Check for App Update"
+                            android:textColor="#05070E"
+                            android:textStyle="bold"
+                            app:backgroundTint="#34D399"
+                            app:cornerRadius="12dp" />'''
+              xml = xml[:end] + btn_xml + xml[end:]
+              open(xml_path, "w").write(xml)
+
+          # 4. Wire Auto-Update Check & Button in MainActivity.kt
+          kt_path = "app/src/main/java/com/myapps/ultraplayer/MainActivity.kt"
+          kt = open(kt_path).read()
+          if "AppUpdater" not in kt:
+              kt = kt.replace(
+                  "        requestMediaPermissions()\n",
+                  "        requestMediaPermissions()\n        AppUpdater.checkForUpdate(this, silent = true)\n",
+                  1
+              )
+              kt = kt.replace(
+                  "        findViewById<MaterialButton>(R.id.streamUrlToolsBtn).setOnClickListener {",
+                  "        findViewById<MaterialButton>(R.id.checkUpdateBtn)?.setOnClickListener {\n            AppUpdater.checkForUpdate(this, silent = false)\n        }\n\n        findViewById<MaterialButton>(R.id.streamUrlToolsBtn).setOnClickListener {",
+                  1
+              )
+              open(kt_path, "w").write(kt)
+          PYEOF
+
+          # 5. Sync Jellyfin FFmpeg Decoder & Media3 Version
           ART=""
           VER=""
           for candidate in "media3-ffmpeg-decoder" "media3-decoder-ffmpeg"; do
@@ -37,36 +249,40 @@ jobs:
             fi
           done
 
-          echo "Resolved FFmpeg Decoder: org.jellyfin.media3:${ART}:${VER}"
           if [ -n "$ART" ] && [ -n "$VER" ]; then
             BASE_VER=$(echo "$VER" | cut -d'+' -f1 | cut -d'-' -f1)
-            echo "Syncing Media3 to version: ${BASE_VER}"
             sed -i "s|org.jellyfin.media3:media3-ffmpeg-decoder:1.4.1+1|org.jellyfin.media3:${ART}:${VER}|g" app/build.gradle.kts
             sed -i "s|androidx.media3:media3-\([a-z-]*\):1.4.1|androidx.media3:media3-\1:${BASE_VER}|g" app/build.gradle.kts
             if [[ ! "$BASE_VER" =~ ^1\.[34]\. ]]; then
               sed -i "s|compileSdk = 34|compileSdk = 35|g" app/build.gradle.kts
             fi
           else
-            echo "FFmpeg decoder metadata not found, building with standard Media3"
             sed -i "/org.jellyfin.media3/d" app/build.gradle.kts
           fi
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Build Debug APK
+      - name: Build Signed APK
         run: gradle assembleDebug --stacktrace
 
-      - name: Upload APK
+      - name: Publish Direct APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v1.${{ github.run_number }}"
+          BUILD_CODE=$((100 + ${{ github.run_number }}))
+          cp app/build/outputs/apk/debug/app-debug.apk UltraPlayer-Pro.apk
+          gh release delete "$TAG" -y 2>/dev/null || true
+          gh release create "$TAG" UltraPlayer-Pro.apk \
+            --title "UltraPlayer Pro $TAG" \
+            --notes "Direct APK update. BuildCode: $BUILD_CODE" \
+            --latest
+
+      - name: Upload APK Backup
         uses: actions/upload-artifact@v4
         with:
           name: UltraPlayer-Pro-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: UltraPlayer-Pro.apk
